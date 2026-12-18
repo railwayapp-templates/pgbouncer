@@ -182,9 +182,9 @@ END {
   for (n = 1; n <= count; n++) {
     db = order[n]
     for (i = 1; i <= 2; i++)
-      add("pgbouncer.client.connections", point(db, attr("state", client_states[i]), clients[db FS client_states[i]], 1))
+      add("pgbouncer.client.connections", point(db, attr("state", client_states[i]), clients[db FS client_states[i]], 1, started))
     for (i = 1; i <= 5; i++)
-      add("pgbouncer.server.connections", point(db, attr("state", server_states[i]), servers[db FS server_states[i]], 1))
+      add("pgbouncer.server.connections", point(db, attr("state", server_states[i]), servers[db FS server_states[i]], 1, started))
     add("pgbouncer.client.max_wait", point(db, "", longest[db] + 0, 0))
     if (db in pool_size) add("pgbouncer.pool.size", point(db, "", pool_size[db], 1))
     if (!((db FS "total_xact_count") in total)) continue
@@ -198,12 +198,18 @@ END {
   }
   if (max_clients > 0) add("pgbouncer.client.connections.limit", point("", "", max_clients, 1))
 
-  split("pgbouncer.client.connections pgbouncer.server.connections pgbouncer.client.max_wait pgbouncer.pool.size pgbouncer.client.connections.limit", gauges, " ")
-  split("{connection} {connection} s {connection} {connection}", gauge_units, " ")
+  # Counts that add up across databases, states and replicas leave as sums that
+  # go up and down (always running values: a delta of those is not a thing a
+  # receiver stores). Limits and the longest wait are gauges.
+  split("pgbouncer.client.connections pgbouncer.server.connections", levels, " ")
+  split("pgbouncer.client.max_wait pgbouncer.pool.size pgbouncer.client.connections.limit", gauges, " ")
+  split("s {connection} {connection}", gauge_units, " ")
   split("pgbouncer.transactions pgbouncer.queries pgbouncer.network.io pgbouncer.client.wait_time pgbouncer.query.time pgbouncer.transaction.time", sums, " ")
   split("{transaction} {query} By s s s", sum_units, " ")
   out = ""
-  for (i = 1; i <= 5; i++) if (points[gauges[i]] != "")
+  for (i = 1; i <= 2; i++) if (points[levels[i]] != "")
+    out = out (out == "" ? "" : ",") "{\"name\":\"" levels[i] "\",\"unit\":\"{connection}\",\"sum\":{\"aggregationTemporality\":2,\"isMonotonic\":false,\"dataPoints\":[" points[levels[i]] "]}}"
+  for (i = 1; i <= 3; i++) if (points[gauges[i]] != "")
     out = out (out == "" ? "" : ",") "{\"name\":\"" gauges[i] "\",\"unit\":\"" gauge_units[i] "\",\"gauge\":{\"dataPoints\":[" points[gauges[i]] "]}}"
   for (i = 1; i <= 6; i++) if (points[sums[i]] != "")
     out = out (out == "" ? "" : ",") "{\"name\":\"" sums[i] "\",\"unit\":\"" sum_units[i] "\",\"sum\":{\"aggregationTemporality\":" (delta ? 1 : 2) ",\"isMonotonic\":true,\"dataPoints\":[" points[sums[i]] "]}}"

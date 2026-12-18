@@ -69,7 +69,9 @@ never holds up a shutdown that waits for clients to leave.
 | `pgbouncer.query.time` | `s` | `database` | Time spent in queries |
 | `pgbouncer.transaction.time` | `s` | `database` | Time spent in transactions |
 
-The first five are gauges, the rest are totals. With
+The two connection counts are sums that go up and down, so they add up across
+databases, states and replicas; the next three are gauges; the rest are
+totals. With
 `OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE=delta` (what Railway asks
 for) a total is the increase since the previous read; otherwise it is a
 running total since the exporter started. At most 100 databases are reported.

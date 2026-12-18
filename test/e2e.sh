@@ -614,6 +614,8 @@ t_otel_exports_statistics_per_database() {
     "Name: pgbouncer.query.time" \
     "Name: pgbouncer.transaction.time" \
     "AggregationTemporality: Delta" \
+    "IsMonotonic: false" \
+    "DataType: Gauge" \
     "database: Str(railway)" \
     "database: Str(second_db)" \
     "state: Str(idle)" \
