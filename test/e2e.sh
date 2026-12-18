@@ -9,7 +9,9 @@
 # image) and walks every assertion about client_tls_sslmode/server_tls_sslmode
 # defaulting, plus the wildcard `[databases]` entry (PGDATABASE=*) that lets
 # a single pooler reach every database on the upstream instead of just one —
-# Railway's postgres-with-pgbouncer template now defaults to this. Each
+# Railway's postgres-with-pgbouncer template now defaults to this. The last
+# tests cover the statistics the image sends over OTLP (otel-metrics.sh),
+# against a real OpenTelemetry Collector. Each
 # assertion is a `t_*` function; final exit code is the count of failed tests.
 #
 # Run: ./test/e2e.sh
@@ -500,6 +502,170 @@ t_explicit_single_database_pin_still_works() {
   docker rm -f "$name" >/dev/null
 }
 
+# ----- statistics over OTLP (otel-metrics.sh) --------------------------------
+# The exporter is on only when the service's variables carry an OTLP
+# endpoint. Off, the image must behave exactly as before: no Unix socket in
+# the generated config, no exporter process, no log line. On, a real
+# OpenTelemetry Collector must receive PgBouncer's statistics per database.
+
+OTEL_COLLECTOR_IMAGE="otel/opentelemetry-collector:0.120.0"
+
+# 0 when the container's log holds the text. grep reads the whole log (no -q):
+# under `set -o pipefail` an early exit would kill `docker logs` with SIGPIPE
+# and turn a match into a failure.
+log_has() {
+  docker logs "$1" 2>&1 | grep -F -- "$2" >/dev/null
+}
+
+start_otel_collector() {
+  local name="$1"
+  docker rm -f "$name" >/dev/null 2>&1 || true
+  docker run -d --name "$name" --label pgbouncer-e2e=1 --network "$NET" \
+    -v "$REPO_ROOT/test/otel-collector.yaml:/etc/otelcol/config.yaml:ro" \
+    "$OTEL_COLLECTOR_IMAGE" >/dev/null || return 1
+  local deadline=$(($(date +%s) + 30))
+  while [ "$(date +%s)" -lt "$deadline" ]; do
+    log_has "$name" "Everything is ready" && return 0
+    sleep 1
+  done
+  return 1
+}
+
+# Keeps a little traffic on two databases until the collector's log holds
+# $needle, or 90 s pass.
+otel_wait_for() {
+  local bouncer="$1" collector="$2" needle="$3" deadline=$(($(date +%s) + 90)) db
+  while [ "$(date +%s)" -lt "$deadline" ]; do
+    for db in railway second_db; do
+      docker exec "$bouncer" psql "postgresql://postgres:testpass@localhost:5432/${db}?sslmode=disable" -c "select 1" >/dev/null 2>&1
+    done
+    log_has "$collector" "$needle" && return 0
+    sleep 1
+  done
+  return 1
+}
+
+t_otel_off_without_endpoint() {
+  local name=t-otel-off
+  start_bouncer "$name" || { ko t_otel_off_without_endpoint "pgbouncer did not come up"; fail_dump t_otel_off_without_endpoint "$name"; return; }
+
+  local socket
+  socket=$(docker exec "$name" grep '^unix_socket_dir' /etc/pgbouncer/pgbouncer.ini | tr -d '[:space:]')
+  assert_eq "$socket" "unix_socket_dir=" "without an OTLP endpoint the generated config must not open a Unix socket" || { ko t_otel_off_without_endpoint ""; fail_dump t_otel_off_without_endpoint "$name"; return; }
+
+  if docker exec "$name" ps -o args | grep -F 'otel-metrics' >/dev/null; then
+    ko t_otel_off_without_endpoint "the exporter is running without an OTLP endpoint"
+    fail_dump t_otel_off_without_endpoint "$name"
+    return
+  fi
+  if log_has "$name" "otel-metrics:"; then
+    ko t_otel_off_without_endpoint "the exporter logged something without an OTLP endpoint"
+    fail_dump t_otel_off_without_endpoint "$name"
+    return
+  fi
+
+  # The rule itself, one case per line: expected exit status, then variables.
+  local expected vars status
+  while read -r expected vars; do
+    # shellcheck disable=SC2086
+    docker exec $vars "$name" /otel-metrics.sh --enabled >/dev/null 2>&1 </dev/null
+    status=$?
+    assert_eq "$status" "$expected" "otel-metrics.sh --enabled with: ${vars:-no variables}" || { ko t_otel_off_without_endpoint ""; return; }
+  done <<'CASES'
+1
+0 -e OTEL_EXPORTER_OTLP_ENDPOINT=http://collector:4318
+0 -e OTEL_EXPORTER_OTLP_METRICS_ENDPOINT=http://collector:4318/v1/metrics
+0 -e OTEL_EXPORTER_OTLP_ENDPOINT=http://collector:4318 -e OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf
+1 -e OTEL_EXPORTER_OTLP_ENDPOINT=http://collector:4318 -e OTEL_EXPORTER_OTLP_PROTOCOL=grpc
+1 -e OTEL_EXPORTER_OTLP_ENDPOINT=http://collector:4318 -e OTEL_SDK_DISABLED=true
+1 -e OTEL_EXPORTER_OTLP_ENDPOINT=http://collector:4318 -e OTEL_METRICS_EXPORTER=none
+CASES
+
+  ok t_otel_off_without_endpoint
+  docker rm -f "$name" >/dev/null
+}
+
+t_otel_exports_statistics_per_database() {
+  local name=t-otel-on collector=t-otel-collector
+  start_otel_collector "$collector" || { ko t_otel_exports_statistics_per_database "the collector did not come up"; fail_dump t_otel_exports_statistics_per_database "$collector"; return; }
+  start_bouncer "$name" \
+    -e OTEL_EXPORTER_OTLP_ENDPOINT="http://${collector}:4318" \
+    -e OTEL_METRIC_EXPORT_INTERVAL=10000 \
+    -e OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE=delta \
+    -e OTEL_SERVICE_NAME=pooler-under-test \
+    || { ko t_otel_exports_statistics_per_database "pgbouncer did not come up"; fail_dump t_otel_exports_statistics_per_database "$name"; return; }
+
+  # Totals are sent as the increase since the previous read, so they first
+  # arrive with the second read.
+  otel_wait_for "$name" "$collector" "pgbouncer.transactions" || { ko t_otel_exports_statistics_per_database "no pgbouncer.transactions reached the collector in 90 s"; fail_dump t_otel_exports_statistics_per_database "$name" "$collector"; return; }
+
+  local got needle
+  got=$(docker logs "$collector" 2>&1)
+  for needle in \
+    "service.name: Str(pooler-under-test)" \
+    "Name: pgbouncer.client.connections" \
+    "Name: pgbouncer.server.connections" \
+    "Name: pgbouncer.client.max_wait" \
+    "Name: pgbouncer.pool.size" \
+    "Name: pgbouncer.client.connections.limit" \
+    "Name: pgbouncer.queries" \
+    "Name: pgbouncer.network.io" \
+    "Name: pgbouncer.client.wait_time" \
+    "Name: pgbouncer.query.time" \
+    "Name: pgbouncer.transaction.time" \
+    "AggregationTemporality: Delta" \
+    "IsMonotonic: false" \
+    "DataType: Gauge" \
+    "database: Str(railway)" \
+    "database: Str(second_db)" \
+    "state: Str(idle)" \
+    "direction: Str(transmit)"; do
+    case "$got" in
+      *"$needle"*) ;;
+      *)
+        ko t_otel_exports_statistics_per_database "the collector never received: $needle"
+        fail_dump t_otel_exports_statistics_per_database "$name" "$collector"
+        return
+        ;;
+    esac
+  done
+  # The admin console's own pseudo-database is not a pool anyone connects to.
+  case "$got" in
+    *"database: Str(pgbouncer)"*)
+      ko t_otel_exports_statistics_per_database "the admin console's own database was exported"
+      fail_dump t_otel_exports_statistics_per_database "$collector"
+      return
+      ;;
+  esac
+  log_has "$name" "otel-metrics: exporting" || { ko t_otel_exports_statistics_per_database "the exporter never said it is exporting"; fail_dump t_otel_exports_statistics_per_database "$name"; return; }
+
+  ok t_otel_exports_statistics_per_database
+  docker rm -f "$name" "$collector" >/dev/null
+}
+
+t_otel_running_totals_by_default() {
+  # Without a temporality preference the specification's default applies:
+  # totals leave as running totals, from the first read on.
+  local name=t-otel-cumulative collector=t-otel-collector-cumulative
+  start_otel_collector "$collector" || { ko t_otel_running_totals_by_default "the collector did not come up"; fail_dump t_otel_running_totals_by_default "$collector"; return; }
+  start_bouncer "$name" \
+    -e OTEL_EXPORTER_OTLP_METRICS_ENDPOINT="http://${collector}:4318/v1/metrics" \
+    -e OTEL_METRIC_EXPORT_INTERVAL=10000 \
+    || { ko t_otel_running_totals_by_default "pgbouncer did not come up"; fail_dump t_otel_running_totals_by_default "$name"; return; }
+
+  otel_wait_for "$name" "$collector" "pgbouncer.transactions" || { ko t_otel_running_totals_by_default "no pgbouncer.transactions reached the collector in 90 s"; fail_dump t_otel_running_totals_by_default "$name" "$collector"; return; }
+
+  log_has "$collector" "AggregationTemporality: Cumulative" || { ko t_otel_running_totals_by_default "totals should be running totals without a preference"; fail_dump t_otel_running_totals_by_default "$collector"; return; }
+  if log_has "$collector" "AggregationTemporality: Delta"; then
+    ko t_otel_running_totals_by_default "a delta total was sent without a preference"
+    return
+  fi
+  log_has "$collector" "service.name: Str(pgbouncer)" || { ko t_otel_running_totals_by_default "the default service name should be pgbouncer"; fail_dump t_otel_running_totals_by_default "$collector"; return; }
+
+  ok t_otel_running_totals_by_default
+  docker rm -f "$name" "$collector" >/dev/null
+}
+
 ALL_TESTS=(
   t_vanilla_boot
   t_tls_allow_default_accepts_both
@@ -513,6 +679,9 @@ ALL_TESTS=(
   t_wildcard_independent_pools_per_database
   t_wildcard_auth_query_role_reaches_other_database
   t_explicit_single_database_pin_still_works
+  t_otel_off_without_endpoint
+  t_otel_exports_statistics_per_database
+  t_otel_running_totals_by_default
 )
 
 trap 'cleanup_test_resources' EXIT

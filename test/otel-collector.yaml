@@ -1,0 +1,15 @@
+# The collector test/e2e.sh posts to: it accepts OTLP over HTTP and prints
+# every metric it receives, so a test can read what arrived.
+receivers:
+  otlp:
+    protocols:
+      http:
+        endpoint: 0.0.0.0:4318
+exporters:
+  debug:
+    verbosity: detailed
+service:
+  pipelines:
+    metrics:
+      receivers: [otlp]
+      exporters: [debug]
