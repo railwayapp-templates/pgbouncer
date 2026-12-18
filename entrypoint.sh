@@ -117,6 +117,16 @@ else
   generate_userlist_if_needed
 fi
 
+# Railway: PgBouncer's statistics over OTLP (otel-metrics.sh), on only when
+# the service's variables carry an OTLP endpoint. The exporter reads the admin
+# console over the local Unix socket, so a generated config opens one for it.
+# Nothing changes for a service without those variables.
+OTEL_METRICS_ON=""
+if /otel-metrics.sh --enabled; then
+  OTEL_METRICS_ON=1
+  export UNIX_SOCKET_DIR="${UNIX_SOCKET_DIR:-/var/run/pgbouncer}"
+fi
+
 if [ ! -f "${PG_CONFIG_FILE}" ]; then
   echo "Creating pgbouncer config in ${PG_CONFIG_DIR}"
 
@@ -264,4 +274,7 @@ echo "Starting $*..."
     sleep 60
   done
 ) &
+if [ -n "$OTEL_METRICS_ON" ]; then
+  /otel-metrics.sh &
+fi
 exec "$@"
